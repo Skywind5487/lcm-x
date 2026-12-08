@@ -5670,6 +5670,10 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
             "depth_target_ratio": engine._config.depth_target_ratio,
             "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
+            "summary_prefix_headroom_leaves": getattr(
+                engine._config, "summary_prefix_headroom_leaves",
+                LCMConfig.summary_prefix_headroom_leaves
+            ),
             "summary_prefix_target_ratio": engine._config.summary_prefix_target_ratio,
             "threshold_full_sweep_max_passes": 12,
             "threshold_full_sweep_max_seconds": engine._foreground_budget_seconds()[1],

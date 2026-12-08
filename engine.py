@@ -320,6 +320,12 @@ def _shutdown_compaction_wait_s() -> float:
 _CONDENSATION_LIGHT_GROUP_TOKENS = 512
 # #1123: the smallest source the adaptive leaf rescue shrinks to (the pre-v0.27.0 default leaf chunk)
 _LEAF_RESCUE_FLOOR_TOKENS = 8_000
+# #245 P4: a sweep target keeps this many rendered leaves of room under the trigger. Only a positive
+# int counts; 0, a negative or a non-int means the default (2), never a crash.
+_PREFIX_HEADROOM_LEAVES_DEFAULT = 2
+# #245 P4: the rendered-leaf contribution used only when the config yields no usable leaf size.
+# Conservative, not measured: one default leaf summary target (#614) stands in for a rendered leaf.
+_PREFIX_HEADROOM_LEAF_FLOOR_TOKENS = 2_000
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
 # Auto-focus topic derivation: infer a compact focus hint from the most recent
@@ -407,6 +413,94 @@ class LeafSummaryResult(NamedTuple):
     model: str
     content_filter_error: bool
     level_3_verbatim: bool
+
+
+def _prefix_headroom_leaves(value: Any) -> int:
+    """#245 P4: N for L = H - N x B. Only a positive int counts; anything else (0, negative, float, None).
+
+    A bool is an int in Python and must not be read as a leaf count.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return _PREFIX_HEADROOM_LEAVES_DEFAULT
+    return value
+
+
+def _prefix_headroom_leaf_tokens(rendered_leaf_tokens: Any) -> int:
+    """#245 P4: B, the rendered-leaf contribution under the trigger.
+
+    A frontier node is a *rendered* summary, so one leaf's summary size (``leaf_target_max_tokens``
+    after #614) is the right order of magnitude. The raw leaf *chunk* is orders of magnitude larger
+    (24k against 2k) and as B it would drive L below zero on every ordinary window, so it is never
+    used here. When no leaf summary size is available the constant below stands in. It is
+    conservative, not measured: no frontier is counted to produce it.
+    """
+    try:
+        value = int(rendered_leaf_tokens)
+    except (TypeError, ValueError):
+        return _PREFIX_HEADROOM_LEAF_FLOOR_TOKENS
+    return value if value > 0 else _PREFIX_HEADROOM_LEAF_FLOOR_TOKENS
+
+
+def compute_sweep_target(
+    *,
+    explicit_tokens: Any = 0,
+    target_ratio: Any = 0.0,
+    context_length: Any = 0,
+    leaf_chunk_tokens: Any = 0,
+    leaf_rendered_tokens: Any = 0,
+    threshold_tokens: Any = 0,
+    headroom_leaves: Any = _PREFIX_HEADROOM_LEAVES_DEFAULT,
+    threshold_share: float = 0.25,
+) -> int:
+    """The threshold sweep's summary-frontier budget, in tokens. Pure: no engine state, no I/O.
+
+    Precedence is unchanged from the pre-P4 function:
+
+    1. a positive explicit ``summary_prefix_target_tokens``;
+    2. a positive ratio x a known window (``summary_prefix_target_ratio``);
+    3. otherwise (P4, #245) ``L = H - N x B``: keep N rendered leaves of headroom under the effective
+       high-water ``H`` (``threshold_tokens``, the host-visible trigger), so a sweep lands the prefix
+       below the trigger instead of only below one leaf chunk. With no known ``H`` there is nothing to
+       subtract from, so the pre-P4 one-leaf fallback stands unchanged.
+
+    The result never drops below a floor that keeps it positive and never more aggressive than the old
+    quarter-of-threshold bound: ``max(1, min(half a leaf chunk, H x threshold_share))``.
+    """
+    try:
+        explicit = int(explicit_tokens or 0)
+    except (TypeError, ValueError):
+        explicit = 0
+    if explicit > 0:
+        return max(1, explicit)
+
+    try:
+        ratio = float(target_ratio or 0.0)
+    except (TypeError, ValueError):
+        ratio = 0.0
+    try:
+        context = int(context_length or 0)
+    except (TypeError, ValueError):
+        context = 0
+    if ratio > 0 and context > 0:
+        return max(1, int(ratio * context))
+
+    try:
+        chunk = int(leaf_chunk_tokens or 0)
+    except (TypeError, ValueError):
+        chunk = 0
+    try:
+        high_water = int(threshold_tokens or 0)
+    except (TypeError, ValueError):
+        high_water = 0
+    if high_water <= 0:
+        # Unknown window: no H to subtract from, so the pre-P4 one-leaf budget is the whole rule.
+        return max(1, chunk)
+
+    headroom = _prefix_headroom_leaves(headroom_leaves) * _prefix_headroom_leaf_tokens(
+        leaf_rendered_tokens
+    )
+    floor = max(1, min(chunk // 2 if chunk > 0 else 0, int(high_water * threshold_share)))
+    return max(floor, high_water - headroom)
 
 
 def _leaf_target_tokens_for(config, source_tokens: int) -> int:
@@ -11331,16 +11425,29 @@ class LCMEngine(
         return []
 
     def _summary_sweep_target_tokens(self) -> int:
-        target = int(self._config.summary_prefix_target_tokens)
-        if target <= 0:
-            if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
-                target = int(self._config.summary_prefix_target_ratio * self.context_length)
-            else:
-                target = int(self._config.leaf_chunk_tokens)
-                if self.threshold_tokens > 0:
-                    # Keep a small window's summary prefix from filling the threshold (rc3).
-                    target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
-        return max(1, target)
+        """Summary-frontier budget for a threshold sweep (#245 P4).
+
+        ``threshold_tokens`` is the effective high-water H the sweep compares against (it already folds in
+        the assembly cap and the absolute override, see ``_set_context_length``), so it is what P4 keeps
+        headroom under. B is one rendered leaf: a frontier node is a summary, not a raw chunk, so the
+        leaf summary size is used, falling back to the raw chunk only when that is unset.
+        """
+        return compute_sweep_target(
+            explicit_tokens=self._config.summary_prefix_target_tokens,
+            target_ratio=self._config.summary_prefix_target_ratio,
+            context_length=self.context_length,
+            leaf_chunk_tokens=self._config.leaf_chunk_tokens,
+            leaf_rendered_tokens=getattr(
+                self._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
+            ),
+            threshold_tokens=self.threshold_tokens,
+            headroom_leaves=getattr(
+                self._config,
+                "summary_prefix_headroom_leaves",
+                LCMConfig.summary_prefix_headroom_leaves,
+            ),
+            threshold_share=compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE,
+        )
 
     def _run_threshold_sweep_condensation(
         self,

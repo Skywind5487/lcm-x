@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class SummaryContentFilterError(RuntimeError):
@@ -30,6 +30,9 @@ class SummaryAttempt:
     route: dict[str, object]
     contract: str
     timing: SummaryTiming
+    # P2 (#243): the closer-recovery decision for this attempt. Empty when recovery was not
+    # offered (accepted reply, non-normal stop, no contract nonce) or not attempted.
+    recovery: dict[str, object] = field(default_factory=dict)
 
 
 # #682: a summary route that cannot serve its model is host/profile config, not a transient failure.

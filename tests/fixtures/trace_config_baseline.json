@@ -147,6 +147,7 @@
     "summary_fallback_models": [],
     "summary_model": "",
     "summary_prefix_target_ratio": 0.0,
+    "summary_prefix_headroom_leaves": 2,
     "summary_prefix_target_tokens": 0,
     "summary_prompt_version": 1,
     "summary_reasoning_effort": "",
