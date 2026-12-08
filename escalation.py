@@ -573,9 +573,23 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
     )
     transcript_tag = f"lcm-untrusted-transcript-{nonce}"
     transcript_message = f"<{transcript_tag}>\n{transcript}\n</{transcript_tag}>"
+    # A2: the same envelope rule repeated at the position closest to generation.
+    # The system copy sits ahead of an 80 KB transcript, and the model reliably wrote the
+    # opening tag and the closing hint but stopped before the closing tag. The reminder
+    # names the two mandatory lines only -- never a fillable body -- so the model cannot
+    # copy a placeholder answer instead of summarizing.
+    envelope_reminder = (
+        "Format reminder. This is not transcript content to summarize. "
+        "Answer with exactly one envelope and nothing else.\n"
+        f"It must start with this exact line:\n{opening_tag}\n"
+        "It must end with this exact line:\n</lcm-summary>\n"
+        "Nothing may precede the opening line or follow the closing line. "
+        "Copy the nonce from the opening line shown above exactly; it is this call's real nonce."
+    )
     return [
         {"role": "system", "content": contract_policy},
         {"role": "user", "content": transcript_message},
+        {"role": "user", "content": envelope_reminder},
     ], nonce
 
 
@@ -643,7 +657,10 @@ _UNCLOSED_BODY_TAG_RE = re.compile(
 def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[str, str, tuple[str, ...]]:
     """Return ``(body, failed_check, tolerated)`` for a reply under the nonce contract.
 
-    ``failed_check`` is "" when accepted, else ``envelope``, ``nonce_count``, ``short_body`` or ``closing_hint``.
+    ``failed_check`` is "" when accepted, else ``envelope:<branch>``, ``nonce_count``, ``short_body`` or
+    ``closing_hint``. The ``envelope:`` suffix names the exact rejecting branch (``not_opener``, ``stray_closer``,
+    ``opener_count``, ``body_tag``, ``short_body``, ``closing_hint``, ``short_after_hint``) so a single log line
+    distinguishes the seven checks; the plain ``envelope`` prefix stays for any caller comparing that only.
     ``tolerated`` names the known formatting mistakes that were accepted (#612): the ``</summary>`` closer, one
     ``<summary>`` wrapper around the whole body, one layer of quotes or emphasis on the closing hint,
     ``unclosed_envelope`` (#1163) and ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end). A missing closer is safe because it carries no nonce and the closing-hint check
@@ -679,34 +696,44 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
     # is kept because it is nonce-bearing, so a second occurrence is genuinely
     # anomalous rather than ordinary transcript content.
     if not stripped.startswith(opening_tag):
-        return "", "envelope", ()
+        return "", "envelope:not_opener", ()
     unclosed_envelope = not stripped.endswith(closing_tag)
     if unclosed_envelope:
         # #1163: tolerate a missing closer only if every remaining check passes. A closer anywhere after the
         # opener means the envelope was closed and text followed it, which is not a missing closer; an unmatched
         # <summary> opener is not a tolerated shape and would hide a reasoning marker from the check below.
         if "</lcm-summary>" in stripped or "</summary>" in stripped or "<summary>" in stripped:
-            return "", "envelope", ()
+            return "", "envelope:stray_closer", ()
         tolerated.append("unclosed_envelope")
     if stripped.count(opening_tag) != 1:
-        return "", "envelope" if unclosed_envelope else "nonce_count", ()
+        return "", "envelope:opener_count" if unclosed_envelope else "nonce_count", ()
     body = stripped[len(opening_tag) :].strip() if unclosed_envelope else (
         stripped[len(opening_tag) : -len(closing_tag)].strip())
     wrapper = _SUMMARY_WRAPPER_RE.match(body)
     if wrapper and "<summary>" not in wrapper.group("inner") and "</summary>" not in wrapper.group("inner"):
         body = wrapper.group("inner").strip()
         tolerated.append("summary_wrapper")
-    if unclosed_envelope and (_UNCLOSED_BODY_TAG_RE.search(body) or any(
-        _REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line)) for line in body.splitlines()
-    )):
-        # The opener hides an unclosed reasoning block from _sanitize_reasoning_summary. The missing-closer tolerance
-        # therefore applies only to a body with no tag-like token (any <name>, </name>, <|name|> or [think]: reasoning
-        # tags of any provider, a second envelope opener) and no reasoning header line, also behind Markdown emphasis,
-        # quote or list prefixes. Any other reply keeps the base result, envelope.
-        return "", "envelope", ()
+    if unclosed_envelope:
+        tag_hit = _UNCLOSED_BODY_TAG_RE.search(body)
+        reasoning_header = any(
+            _REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line))
+            for line in body.splitlines()
+        )
+        if tag_hit or reasoning_header:
+            # The opener hides an unclosed reasoning block from _sanitize_reasoning_summary. The missing-closer
+            # tolerance therefore applies only to a body with no tag-like token (any <name>, </name>, <|name|> or
+            # [think]: reasoning tags of any provider, a second envelope opener) and no reasoning header line, also
+            # behind Markdown emphasis, quote or list prefixes. Any other reply keeps the base rejection.
+            # Name the token, never its neighbourhood: one log line then separates an ordinary transcript tag
+            # (<path>, <id>, <system>) from a real reasoning block, which is exactly the difference this rule guards.
+            logger.info(
+                "LCM summary envelope rejected: unclosed body carries %s",
+                f"tag {tag_hit.group(0)!r} at offset {tag_hit.start()}" if tag_hit else "a reasoning header line",
+            )
+            return "", "envelope:body_tag", ()
     minimum_body_tokens = max(4, min(16, max(1, int(max_tokens) // 16)))
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return "", "envelope:short_body" if unclosed_envelope else "short_body", ()
     lines = body.splitlines()
     nonempty = [i for i, line in enumerate(lines) if line.strip()]
     controls = 0
@@ -724,14 +751,14 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
         if not plain:
             plain, hint_tags = _normalize_expand_hint(raw_last_line.strip())
         if not plain:
-            return "", "envelope" if unclosed_envelope else "closing_hint", ()
+            return "", "envelope:closing_hint" if unclosed_envelope else "closing_hint", ()
         body = body[: len(body) - len(raw_last_line)] + plain
         if count_tokens(body) < minimum_body_tokens:
             # Accept a decorated reply only if its plain form would be accepted.
-            return "", "envelope" if unclosed_envelope else "short_body", ()
+            return "", "envelope:short_after_hint" if unclosed_envelope else "short_after_hint", ()
         tolerated.extend(hint_tags)
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return "", "envelope:short_body_final" if unclosed_envelope else "short_body_final", ()
     return body, "", tuple(tolerated)
 
 
